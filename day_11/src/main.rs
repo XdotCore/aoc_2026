@@ -1,7 +1,8 @@
-use std::{collections::HashSet, fs, path::Path};
+use std::{collections::VecDeque, fs, ops::Range, path::Path};
 
 use chumsky::prelude::*;
 use enum_display::EnumDisplay;
+use itertools::Itertools;
 
 fn main() {
     let input = std::env::args().nth(1).unwrap();
@@ -179,37 +180,41 @@ impl Op {
         }
     }
 
-    fn apply_rev(&self, acc: isize) -> HashSet<isize> {
+    fn apply_rev(&self, acc: &mut Possibilities) {
         match self {
             &Self::Add(a, b) => {
-                HashSet::from([match (a, b) {
-                    (Val::Acc, Val::Int(b)) => acc - b,
-                    (Val::Int(a), Val::Acc) => acc - a,
+                match (a, b) {
+                    (Val::Acc, Val::Int(b)) => acc.offset(|acc| acc - b),
+                    (Val::Int(a), Val::Acc) => acc.offset(|acc| acc - a),
                     _ => unimplemented!("Not part of AOC input"),
-                }])
+                }
             }
             &Self::Sub(a, b) => {
-                HashSet::from([match (a, b) {
-                    (Val::Acc, Val::Int(b)) => acc + b,
-                    (Val::Int(a), Val::Acc) => a - acc,
+                match (a, b) {
+                    (Val::Acc, Val::Int(b)) => acc.offset(|acc| acc + b),
+                    (Val::Int(a), Val::Acc) => acc.offset(|acc| a - acc),
                     _ => unimplemented!("Not part of AOC input"),
-                }])
+                }
             }
             Self::If(op, cmp) => {
-                let mut new = HashSet::new();
-                let new_acc = match op.apply_rev(acc).iter().next() {
-                    Some(&new) => new,
-                    None => unimplemented!("Nested ifs not part of AOC input"),
-                };
-
-                if cmp.compare(new_acc) {
-                    new.insert(new_acc);
+                let mut new = acc.clone();
+                op.apply_rev(&mut new);
+                
+                match *cmp {
+                    Cmp::GT(Val::Acc, Val::Int(at))
+                    | Cmp::LT(Val::Int(at), Val::Acc) => {
+                        acc.truncate(at, false, false);
+                        new.truncate(at, true, true);
+                    }
+                    Cmp::LT(Val::Acc, Val::Int(at))
+                    | Cmp::GT(Val::Int(at), Val::Acc) => {
+                        acc.truncate(at, true, false);
+                        new.truncate(at, false, true);
+                    }
+                    _ => unimplemented!("Not part of AOC input"),
                 }
-                if !cmp.compare(acc) {
-                    new.insert(acc);
-                }
 
-                new
+                acc.combine(new);
             }
         }
     }
@@ -222,20 +227,100 @@ impl Op {
         acc
     }
 
-    fn run_rev(ops: &[Self], end: isize) -> HashSet<isize> {
-        let count = ops.len();
-        let mut acc = HashSet::from([end]);
-        println!("acc.len() == {}", acc.len());
-        for (i, op) in ops.iter().rev().enumerate() {
-            let mut new_acc = HashSet::new();
-
-            for acc in acc {
-                new_acc.extend(op.apply_rev(acc));
-            }
-
-            acc = new_acc;
-            println!("{i}/{count}: acc.len() == {}", acc.len());
+    fn run_rev(ops: &[Self], end: isize) -> Possibilities {
+        let mut acc = Possibilities::from(end);
+        for op in ops.iter().rev() {
+            op.apply_rev(&mut acc);
         }
         acc
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Possibilities {
+    ranges: VecDeque<Range<isize>>,
+}
+
+impl Possibilities {
+    fn len(&self) -> usize {
+        self.ranges.iter()
+            .map(|r| r.len())
+            .sum()
+    }
+
+    fn combine(&mut self, other: Self) {
+        self.ranges.extend(other.ranges);
+        self.sort_starts();
+        self.merge_overlap();
+    }
+
+    fn sort_starts(&mut self) {
+        self.ranges.make_contiguous()
+            .sort_by(|a, b| a.start.cmp(&b.start));
+    }
+
+    fn merge_overlap(&mut self) {
+        self.ranges = self.ranges.drain(..).coalesce(|lower, upper| {
+            if lower.end >= upper.start {
+                Ok(lower.start..lower.end.max(upper.end))
+            } else {
+                Err((lower, upper))
+            }
+        }).collect();
+    }
+
+    fn offset(&mut self, op: impl Fn(isize) -> isize) {
+        for range in &mut self.ranges {
+            range.start = op(range.start);
+            range.end = op(range.end);
+            if range.start > range.end {
+                (range.start, range.end) = (range.end + 1, range.start + 1)
+            }
+        }
+        self.sort_starts();
+    }
+
+    fn truncate(&mut self, at: isize, lower: bool, inclusive: bool) {
+        let at = at + isize::from(lower == inclusive);
+
+        if lower {
+            while let Some(mut range) = self.ranges.pop_front() {
+                if range.end > at {
+                    range.start = range.start.max(at);
+                    self.ranges.push_front(range);
+                    break;
+                }
+            }
+        } else {
+            while let Some(mut range) = self.ranges.pop_back() {
+                if range.start < at {
+                    range.end = range.end.min(at);
+                    self.ranges.push_back(range);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+impl From<isize> for Possibilities {
+    fn from(value: isize) -> Self {
+        Self {
+            ranges: VecDeque::from([value..value+1]),
+        }
+    }
+}
+
+impl<const N: usize> From<[isize; N]> for Possibilities {
+    fn from(value: [isize; N]) -> Self {
+        let mut new = Self {
+            ranges: value.iter()
+                .map(|&val| val..val+1)
+                .collect(),
+        };
+        new.sort_starts();
+        new.merge_overlap();
+
+        new
     }
 }
