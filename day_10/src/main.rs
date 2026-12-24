@@ -1,5 +1,7 @@
 use std::{fs, path::Path, str::FromStr};
 
+use pathfinding::prelude::*;
+
 fn main() {
     let input = std::env::args().nth(1).unwrap();
     let input = Path::new(&input);
@@ -57,72 +59,78 @@ impl TryFrom<char> for Tile {
 
 struct Board {
     robots: Vec<(usize, usize)>,
-    distances: Vec<Vec<Option<usize>>>,
+    shelters: Vec<(usize, usize)>,
+    paths: Vec<Vec<bool>>,
 }
 
 impl Board {
-    fn sum_robot_distances(&self) -> usize {
-        self.robots.iter()
-            .map(|&(x, y)| self.distances[y][x].unwrap_or(0))
-            .sum()
-    }
-
-    fn distance_sum(&self, tiles: &Vec<(usize, usize)>) -> usize {
-        tiles.iter()
-            .map(|&(x, y)| self.distances[y][x].unwrap())
-            .sum()
-    }
-
     fn move_in_dir(&self, tile: (usize, usize), dir: Direction) -> (usize, usize) {
-        match dir.move_in_dir(tile) {
-            Some(new) => {
-                let (x, y) = new;
-                match self.distances[y][x] {
-                    Some(_) => new,
-                    None => tile,
-                }
-            }
-            None => tile,
-        }
+        dir.move_in_dir(tile)
+            .and_then(|(x, y)| self.paths[y][x].then_some((x, y)))
+            .unwrap_or(tile)
     }
 
-    fn synced_distances(&self) -> usize {
-        let mut robots = self.robots.clone();
+    fn sum_robot_distances(&self) -> usize {
+        let distances = self.shelters.iter()
+            .fold(vec![vec![None; self.paths[0].len()]; self.paths.len()], |mut distances, shelter| {
+                let mut current_poses = vec![*shelter];
+                let mut steps = 0;
 
-        let mut steps = 0;
-        while self.distance_sum(&robots) > 0 {
-            steps += 1;
+                while current_poses.len() > 0 {
+                    steps += 1;
+                    
+                    current_poses = current_poses.iter()
+                        .map(|&current_pos| Direction::ALL.iter()
+                            .map(move |&dir| self.move_in_dir(current_pos, dir))
+                            .filter(move |&new| new != current_pos)
+                            .filter(|&(x, y)| steps < distances[y][x].unwrap_or(usize::MAX)))
+                        .flatten()
+                        .collect();
 
-            self.print_with_robots(&robots);
-            let mut a = String::new();
-            _ = std::io::stdin().read_line(&mut a);
+                    for &(x, y) in &current_poses {
+                        distances[y][x] = Some(steps);
+                    }
+                }
 
-            robots = Direction::ALL.iter()
-                .map(|&dir| {
-                    let new = robots.iter()
+                distances
+            });
+
+        self.robots.iter()
+            .map(|&(x, y)| distances[y][x].unwrap_or(0))
+            .sum()
+    }
+
+    fn synced_distance(&self) -> usize {
+        let min_path = bfs(
+            &self.robots,
+            |robots| {
+                Direction::ALL.iter()
+                    .map(|&dir| robots.iter()
                         .map(|&robot| self.move_in_dir(robot, dir))
-                        .collect::<Vec<_>>();
-                    (self.distance_sum(&new), new)
-                })
-                .min_by(|a, b| a.0.cmp(&b.0))
-                .map(|(_, new)| new)
-                .unwrap();
-        }
-
-        steps
+                        .collect()
+                    )
+                    .filter(|new| new != robots)
+                    .collect::<Vec<_>>()
+            },
+            |robots| {
+                *robots == self.shelters
+            });
+        
+        min_path.map(|mp| mp.len() - 1)
+            .unwrap_or(0)
     }
 
     #[allow(unused)]
     fn print_with_robots(&self, robots: &Vec<(usize, usize)>) {
-        for y in 0..self.distances.len() {
-            for x in 0..self.distances[y].len() {
+        for y in 0..self.paths.len() {
+            for x in 0..self.paths[y].len() {
                 if robots.contains(&(x, y)) {
-                    print!(" @  ");
+                    print!("@");
                 }
                 else {
-                    match self.distances[y][x] {
-                        Some(distance) => print!("{distance: ^4}"),
-                        None => print!("####"),
+                    match self.paths[y][x] {
+                        true => print!(" "),
+                        false => print!("#"),
                     }
                 }
             }
@@ -137,9 +145,9 @@ impl From<Vec<Vec<Tile>>> for Board {
             let mut robots = Vec::new();
             let mut shelters = Vec::new();
 
-            for y in 0..tiles.len() {
-                for x in 0..tiles[y].len() {
-                    match tiles[y][x] {
+            for (y, row) in tiles.iter().enumerate() {
+                for (x, tile) in row.iter().enumerate() {
+                    match tile {
                         Tile::Robot => &mut robots,
                         Tile::Shelter => &mut shelters,
                         _ => continue,
@@ -150,56 +158,16 @@ impl From<Vec<Vec<Tile>>> for Board {
             (robots, shelters)
         };
 
-        fn get_neighboors_except(tiles: &Vec<Vec<Tile>>, pos: (usize, usize), except: (usize, usize)) -> Vec<(usize, usize)> {
-            Direction::ALL.iter()
-                .filter_map(|&dir| {
-                    dir.move_in_dir(pos)
-                        .filter(|&next| {
-                            let (x, y) = next;
-                            next != except && tiles[y][x] != Tile::Crystal
-                        })
-                })
-                .collect()
-        }
-
-        fn all_from_shelter(distances: &mut Vec<Vec<Option<usize>>>, tiles: &Vec<Vec<Tile>>, shelter: (usize, usize)) {
-            let mut curr_poses = vec![(shelter, get_neighboors_except(tiles, shelter, shelter))];
-
-            let mut steps = 0;
-            loop {
-                steps += 1;
-                let mut next_poses = Vec::new();
-
-                for (curr_pos, n_poses) in curr_poses {
-                    for n_pos in n_poses {
-                        let (x, y) = n_pos;
-                        distances[y][x] = Some(
-                            distances[y][x]
-                                .map(|distance| distance.min(steps))
-                                .unwrap_or(steps)
-                        );
-                        next_poses.push((n_pos, get_neighboors_except(&tiles, n_pos, curr_pos)))
-                    }
-                }
-
-                if next_poses.len() == 0 {
-                    return;
-                }
-
-                curr_poses = next_poses;
-            }
-        }
-
-        let mut distances = vec![vec![None; tiles[0].len()]; tiles.len()];
-        for &shelter in &shelters {
-            let (x, y) = shelter;
-            distances[y][x] = Some(0);
-            all_from_shelter(&mut distances, &tiles, shelter);
-        }
+        let paths = tiles.iter()
+            .map(|row| row.iter()
+                .map(|&tile| tile != Tile::Crystal)
+                .collect())
+            .collect();
 
         Self {
             robots,
-            distances,
+            shelters,
+            paths,
         }
     }
 }
@@ -210,13 +178,10 @@ impl FromStr for Board {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(
             s.lines()
-                .filter_map(|line| {
-                    let row = line.chars()
-                        .filter_map(|c| c.try_into().ok())
-                        .collect::<Vec<_>>();
-
-                    (!row.is_empty()).then_some(row)
-                })
+                .map(|line| line.chars()
+                    .filter_map(|c| c.try_into().ok())
+                    .collect::<Vec<_>>())
+                .filter(|row| !row.is_empty())
                 .collect::<Vec<_>>()
                 .into()
         )
@@ -233,7 +198,7 @@ impl MegaBoard {
     }
 
     fn mult_synced_distances(&self) -> usize {
-        self.mult_op(Board::synced_distances)
+        self.mult_op(Board::synced_distance)
     }
 
     fn mult_op(&self, op: fn (&Board) -> usize) -> usize {
